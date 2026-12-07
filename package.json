@@ -1,0 +1,18 @@
+{
+  "name": "meshmeet",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Serverless P2P video meetings in the browser — no signaling server, invite links carry the WebRTC handshake.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^3.0.5"
+  }
+}
