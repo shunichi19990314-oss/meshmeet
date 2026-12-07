@@ -28,6 +28,56 @@ const MIME = {
   '.wasm': 'application/wasm',
 };
 
+/* ------------------------------------------------------------------ */
+/* GET /api/turn — ICE servers for the client                          */
+/*                                                                     */
+/* When TURN_KEY_ID and TURN_API_TOKEN are set, ask Cloudflare        */
+/* Realtime TURN for short-lived relay credentials so peers on        */
+/* UDP-blocked or symmetric-NAT networks can still connect. The       */
+/* response is cached in memory for ~1 hour (credentials live 24h).   */
+/* Without the env vars — or if Cloudflare is unreachable — the       */
+/* client simply gets the default STUN servers. The API token is      */
+/* only ever used in the outbound Authorization header, never logged  */
+/* or returned.                                                       */
+/* ------------------------------------------------------------------ */
+
+const DEFAULT_ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
+let turnCache = null; // { expiresAt: number, iceServers: object[] }
+
+async function getIceServers() {
+  const keyId = process.env.TURN_KEY_ID;
+  const apiToken = process.env.TURN_API_TOKEN;
+  if (!keyId || !apiToken) return DEFAULT_ICE_SERVERS;
+  if (turnCache && turnCache.expiresAt > Date.now()) return turnCache.iceServers;
+  try {
+    const res = await fetch(
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ttl: 86400 }),
+      },
+    );
+    if (!res.ok) throw new Error(`TURN credential request failed with ${res.status}`);
+    const data = await res.json();
+    const turnServer = data && data.iceServers;
+    if (!turnServer || !turnServer.urls) throw new Error('Unexpected TURN response shape');
+    const iceServers = [...DEFAULT_ICE_SERVERS, turnServer];
+    turnCache = { iceServers, expiresAt: Date.now() + 60 * 60 * 1000 };
+    return iceServers;
+  } catch {
+    // Relay unavailable right now — STUN-only is still useful, never fail.
+    return DEFAULT_ICE_SERVERS;
+  }
+}
+
 async function tryFile(path) {
   try {
     const s = await stat(path);
@@ -39,6 +89,16 @@ async function tryFile(path) {
 const server = createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', 'http://localhost');
+    if (url.pathname === '/api/turn') {
+      const iceServers = await getIceServers();
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        // Bodies can carry short-lived TURN credentials — never cache them.
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ iceServers }));
+      return;
+    }
     let pathname = decodeURIComponent(url.pathname);
     if (pathname.endsWith('/')) pathname += 'index.html';
     const safe = normalize(pathname).replace(/^(\.\.[/\\])+/, '');

@@ -1,7 +1,8 @@
 import './style.css';
-import { decodePayload, encodePayload, PayloadError } from './sdpPayload';
+import { CODE_PREFIX, decodePayload, encodePayload, extractCode, PayloadError } from './sdpPayload';
 import { MeshRoom, qualityForRtt, type ChatEnvelope, type PeerStatus } from './meshLogic';
-import { PeerSession } from './peer';
+import { PeerSession, fetchIceServers } from './peer';
+import { getLang, setLang, t, type I18nKey } from './i18n';
 
 /* ------------------------------------------------------------------ */
 /* DOM helpers                                                         */
@@ -33,6 +34,12 @@ const chatInput = $<HTMLInputElement>('chat-input');
 const shareBtn = $<HTMLButtonElement>('share-screen');
 const leaveBtn = $<HTMLButtonElement>('leave-btn');
 const toastEl = $<HTMLDivElement>('toast');
+const langToggle = $<HTMLButtonElement>('lang-toggle');
+const createInviteBtn = $<HTMLButtonElement>('create-invite');
+const micBtn = $<HTMLButtonElement>('toggle-mic');
+const camBtn = $<HTMLButtonElement>('toggle-cam');
+const localTileName = $<HTMLSpanElement>('local-tile-name');
+const localTileQuality = $<HTMLSpanElement>('local-tile-quality');
 
 let toastTimer: number | undefined;
 function toast(message: string): void {
@@ -47,19 +54,32 @@ function toast(message: string): void {
 async function copyText(text: string, textarea?: HTMLTextAreaElement): Promise<void> {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Copied to clipboard');
+    toast(t('copied'));
   } catch {
     if (textarea) {
       textarea.focus();
       textarea.select();
       document.execCommand('copy');
-      toast('Copied to clipboard');
+      toast(t('copied'));
     }
   }
 }
 
 function myName(): string {
-  return nameInput.value.trim() || 'Anonymous';
+  return nameInput.value.trim() || t('anonymous');
+}
+
+/** Localised text for an error: payload errors carry an i18n key. */
+function describeError(err: unknown, fallback: I18nKey): string {
+  if (err instanceof PayloadError) {
+    return err.messageKey ? t(err.messageKey as I18nKey) : err.message;
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return t(fallback);
+}
+
+function statusLabel(status: PeerStatus): string {
+  return t(`status.${status}` as I18nKey);
 }
 
 /* ------------------------------------------------------------------ */
@@ -73,53 +93,88 @@ const tiles = new Map<string, HTMLDivElement>();
 let role: 'host' | 'guest' | null = null;
 let screenStream: MediaStream | null = null;
 
+/** Which media-status message applies right now (re-rendered on language change). */
+let mediaState: I18nKey = 'mediaOff';
+/** Which local-preview badge applies right now. */
+let badgeKey: I18nKey = 'badgeCameraOff';
+
 const isRelay = () => role === 'host';
+
+/**
+ * ICE servers are resolved once, lazily: the /api/turn fetch (TURN relay
+ * credentials on the Railway deployment) must not block page load, and the
+ * result is shared by every peer session in this tab.
+ */
+let iceServersPromise: Promise<RTCIceServer[]> | null = null;
+function loadIceServers(): Promise<RTCIceServer[]> {
+  iceServersPromise ??= fetchIceServers();
+  return iceServersPromise;
+}
 
 /* ------------------------------------------------------------------ */
 /* Local media                                                         */
 /* ------------------------------------------------------------------ */
 
+function renderMediaStatus(): void {
+  mediaStatus.textContent = t(mediaState);
+}
+
+function renderBadge(): void {
+  localBadge.textContent = t(badgeKey);
+}
+
+function updateMediaButtons(): void {
+  const audio = localStream?.getAudioTracks()[0];
+  const video = localStream?.getVideoTracks()[0];
+  micBtn.textContent = audio && !audio.enabled ? t('unmute') : t('mute');
+  camBtn.textContent = video && !video.enabled ? t('camOn') : t('camOff');
+}
+
 async function enableMedia(): Promise<void> {
   try {
     localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-    mediaStatus.textContent = 'Camera and microphone are on.';
+    mediaState = 'mediaOn';
   } catch (videoErr) {
     try {
       localStream = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
-      mediaStatus.textContent =
-        'Camera was unavailable or denied, so you joined audio-only. Check the browser permission icon if this was a mistake.';
+      mediaState = 'mediaAudioOnly';
       console.warn('Video capture failed, fell back to audio-only:', videoErr);
     } catch {
       localStream = null;
-      mediaStatus.textContent =
-        'Camera and microphone were both denied. You can still create or open invites, but peers will not see or hear you until you allow access and re-enable media.';
-      localBadge.textContent = 'no media';
+      mediaState = 'mediaDenied';
+      badgeKey = 'badgeNoMedia';
+      renderMediaStatus();
+      renderBadge();
       return;
     }
   }
+  renderMediaStatus();
   localVideo.srcObject = localStream;
   if (!screenStream) tileLocalVideo.srcObject = localStream;
   const hasVideo = localStream.getVideoTracks().length > 0;
-  localBadge.textContent = hasVideo ? 'preview' : 'audio only';
-  $<HTMLButtonElement>('toggle-mic').disabled = localStream.getAudioTracks().length === 0;
-  $<HTMLButtonElement>('toggle-cam').disabled = !hasVideo;
+  badgeKey = hasVideo ? 'badgePreview' : 'badgeAudioOnly';
+  renderBadge();
+  micBtn.disabled = localStream.getAudioTracks().length === 0;
+  camBtn.disabled = !hasVideo;
+  updateMediaButtons();
 }
 
 $<HTMLButtonElement>('enable-media').addEventListener('click', () => void enableMedia());
 
-$<HTMLButtonElement>('toggle-mic').addEventListener('click', (ev) => {
+micBtn.addEventListener('click', () => {
   const track = localStream?.getAudioTracks()[0];
   if (!track) return;
   track.enabled = !track.enabled;
-  (ev.currentTarget as HTMLButtonElement).textContent = track.enabled ? '🎙️ Mute' : '🔇 Unmute';
+  updateMediaButtons();
 });
 
-$<HTMLButtonElement>('toggle-cam').addEventListener('click', (ev) => {
+camBtn.addEventListener('click', () => {
   const track = localStream?.getVideoTracks()[0];
   if (!track) return;
   track.enabled = !track.enabled;
-  (ev.currentTarget as HTMLButtonElement).textContent = track.enabled ? '📷 Camera off' : '📷 Camera on';
-  localBadge.textContent = track.enabled ? 'preview' : 'camera muted';
+  badgeKey = track.enabled ? 'badgePreview' : 'badgeCameraMuted';
+  renderBadge();
+  updateMediaButtons();
 });
 
 /* ------------------------------------------------------------------ */
@@ -137,11 +192,11 @@ function ensureTile(peerId: string): HTMLDivElement {
   video.playsInline = true;
   const name = document.createElement('span');
   name.className = 'tile-name';
-  name.textContent = peer?.name ?? 'Guest';
+  name.textContent = peer?.name ?? t('guestFallback');
   const quality = document.createElement('span');
   quality.className = 'tile-quality';
   quality.dataset.quality = 'unknown';
-  quality.textContent = 'connecting…';
+  quality.textContent = t('connectingEllipsis');
   tile.append(video, name, quality);
   tileGrid.appendChild(tile);
   tiles.set(peerId, tile);
@@ -161,7 +216,11 @@ function removeTile(peerId: string): void {
 function refreshPeerUi(): void {
   const peers = room.listPeers();
   peerCountEl.textContent =
-    room.activeCount === 0 ? 'just you' : `${room.activeCount} guest${room.activeCount === 1 ? '' : 's'}`;
+    room.activeCount === 0
+      ? t('justYou')
+      : room.activeCount === 1
+        ? t('guestsOne')
+        : t('guestsMany', { n: room.activeCount });
   peerListEl.innerHTML = '';
   for (const peer of peers) {
     const li = document.createElement('li');
@@ -171,8 +230,8 @@ function refreshPeerUi(): void {
     const q = qualityForRtt(peer.rttMs);
     right.textContent =
       peer.status === 'connected' && peer.rttMs !== null
-        ? `${peer.status} · ${Math.round(peer.rttMs)} ms (${q})`
-        : peer.status;
+        ? `${statusLabel(peer.status)} · ${Math.round(peer.rttMs)} ms (${t(`quality.${q}` as I18nKey)})`
+        : statusLabel(peer.status);
     li.append(left, right);
     peerListEl.appendChild(li);
 
@@ -182,7 +241,9 @@ function refreshPeerUi(): void {
       if (badge) {
         badge.dataset.quality = peer.status === 'connected' ? q : 'unknown';
         badge.textContent =
-          peer.status === 'connected' && peer.rttMs !== null ? `${Math.round(peer.rttMs)} ms` : peer.status;
+          peer.status === 'connected' && peer.rttMs !== null
+            ? `${Math.round(peer.rttMs)} ms`
+            : statusLabel(peer.status);
       }
       const nameEl = tile.querySelector<HTMLElement>('.tile-name');
       if (nameEl) nameEl.textContent = peer.name;
@@ -192,9 +253,7 @@ function refreshPeerUi(): void {
   shareBtn.disabled = !inCall;
   leaveBtn.disabled = !inCall;
   inviteStatus.textContent =
-    room.activeCount === 0
-      ? 'No pending invites. You can host up to 4 guests.'
-      : `${room.activeCount} of 4 guest slots in use.`;
+    room.activeCount === 0 ? t('inviteNone') : t('inviteSlots', { n: room.activeCount });
 }
 
 /* ------------------------------------------------------------------ */
@@ -207,7 +266,7 @@ function appendChat(envelope: ChatEnvelope, mine: boolean): void {
   div.className = `chat-msg${mine ? ' mine' : ''}`;
   const who = document.createElement('span');
   who.className = 'who';
-  who.textContent = mine ? 'You' : envelope.fromName;
+  who.textContent = mine ? t('you') : envelope.fromName;
   const body = document.createElement('span');
   body.textContent = envelope.text;
   div.append(who, body);
@@ -247,7 +306,7 @@ chatForm.addEventListener('submit', (ev) => {
     if (sessions.get(targetId)?.sendChat(envelope)) delivered++;
   }
   if (sessions.size > 0 && delivered === 0) {
-    appendSystem('No peer is connected yet — that message only exists on this device.');
+    appendSystem(t('sysNoPeer'));
   }
 });
 
@@ -262,7 +321,7 @@ function cleanupPeer(peerId: string, announce: boolean): void {
   removeTile(peerId);
   room.removePeer(peerId);
   document.querySelector(`.pending-invite[data-peer="${peerId}"]`)?.remove();
-  if (announce && peer) appendSystem(`${peer.name} left the call.`);
+  if (announce && peer) appendSystem(t('sysLeft', { name: peer.name }));
   refreshPeerUi();
 }
 
@@ -278,12 +337,12 @@ function eventsFor(peerId: string) {
       const was = room.getPeer(peerId)?.status;
       room.setStatus(peerId, status);
       if (status === 'connected' && was !== 'connected') {
-        appendSystem(`${room.getPeer(peerId)?.name ?? 'A guest'} joined the call.`);
-        toast('Peer connected');
+        appendSystem(t('sysJoined', { name: room.getPeer(peerId)?.name ?? t('guestFallback') }));
+        toast(t('peerConnected'));
       }
       refreshPeerUi();
       if (status === 'failed') {
-        appendSystem('A connection failed (NAT/firewall). It will be removed — create a fresh invite to retry.');
+        appendSystem(t('sysConnFailed'));
         window.setTimeout(() => cleanupPeer(peerId, false), 1500);
       } else if (status === 'closed') {
         cleanupPeer(peerId, true);
@@ -304,37 +363,37 @@ function renderPendingInvite(peerId: string, code: string): void {
   wrap.dataset.peer = peerId;
 
   const title = document.createElement('h4');
-  title.textContent = 'Invite — send one of these to your guest';
+  title.textContent = t('invitePanelTitle');
   const linkArea = document.createElement('textarea');
   linkArea.rows = 3;
   linkArea.readOnly = true;
   linkArea.value = link;
   const copyLink = document.createElement('button');
   copyLink.type = 'button';
-  copyLink.textContent = '📋 Copy invite link';
+  copyLink.textContent = t('copyInviteLink');
   copyLink.addEventListener('click', () => void copyText(link, linkArea));
   const copyCode = document.createElement('button');
   copyCode.type = 'button';
-  copyCode.textContent = '📋 Copy invite code only';
+  copyCode.textContent = t('copyInviteCode');
   copyCode.addEventListener('click', () => void copyText(code, linkArea));
 
   const responseLabel = document.createElement('label');
   responseLabel.className = 'field';
-  responseLabel.textContent = "Then paste the guest's response code here";
+  responseLabel.textContent = t('pasteResponseLabel');
   const responseArea = document.createElement('textarea');
   responseArea.rows = 3;
-  responseArea.placeholder = 'MM1.… response code from the guest';
+  responseArea.placeholder = t('responsePlaceholder');
   responseLabel.appendChild(responseArea);
 
   const completeBtn = document.createElement('button');
   completeBtn.type = 'button';
   completeBtn.className = 'primary';
-  completeBtn.textContent = 'Complete connection ✓';
+  completeBtn.textContent = t('completeConnection');
   completeBtn.addEventListener('click', () => void completeHandshake(peerId, responseArea.value, wrap));
 
   const hint = document.createElement('p');
   hint.className = 'hint';
-  hint.textContent = 'Each invite works for exactly one guest. Create another invite for the next guest.';
+  hint.textContent = t('inviteHint');
 
   wrap.append(title, linkArea, copyLink, copyCode, responseLabel, completeBtn, hint);
   pendingInvitesEl.appendChild(wrap);
@@ -346,47 +405,49 @@ async function completeHandshake(peerId: string, responseText: string, wrap: HTM
   try {
     const payload = await decodePayload(responseText);
     if (payload.kind !== 'answer') {
-      throw new PayloadError('That is an invite (offer) code, not a response (answer) code.');
+      throw new PayloadError(
+        'That is an invite (offer) code, not a response (answer) code.',
+        'wrongCodeAnswer',
+      );
     }
     room.setName(peerId, payload.name);
     await session.completeWithAnswer(payload.sdp);
     room.setStatus(peerId, 'connecting');
     wrap.remove();
-    appendSystem(`Handshake complete — connecting to ${payload.name}…`);
+    appendSystem(t('sysHandshake', { name: payload.name }));
     refreshPeerUi();
   } catch (err) {
-    toast(err instanceof Error ? err.message : 'That response code could not be used.');
+    toast(describeError(err, 'responseUnusable'));
   }
 }
 
-$<HTMLButtonElement>('create-invite').addEventListener('click', async () => {
+createInviteBtn.addEventListener('click', async () => {
   if (!room.hasRoomForAnother()) {
-    toast('This room is full (4 guests max).');
+    toast(t('roomFull'));
     return;
   }
   if (role === 'guest') {
-    toast('You joined as a guest — only the host can invite more people in this design.');
+    toast(t('guestCannotInvite'));
     return;
   }
   role = 'host';
-  const btn = $<HTMLButtonElement>('create-invite');
-  btn.disabled = true;
-  btn.textContent = 'Gathering network candidates…';
+  createInviteBtn.disabled = true;
+  createInviteBtn.textContent = t('gathering');
   try {
     const peerId = crypto.randomUUID();
-    const session = new PeerSession(eventsFor(peerId));
+    const session = new PeerSession(eventsFor(peerId), await loadIceServers());
     sessions.set(peerId, session);
-    room.addPeer(peerId, 'Guest', true);
+    room.addPeer(peerId, t('guestFallback'), true);
     const sdp = await session.createOfferSdp(localStream);
     const code = await encodePayload({ v: 1, kind: 'offer', sdp, name: myName() });
     renderPendingInvite(peerId, code);
     refreshPeerUi();
   } catch (err) {
     console.error(err);
-    toast('Could not create an invite. See the console for details.');
+    toast(t('inviteCreateFailed'));
   } finally {
-    btn.disabled = false;
-    btn.textContent = '➕ Create an invite for a guest';
+    createInviteBtn.disabled = false;
+    createInviteBtn.textContent = t('createInvite');
   }
 });
 
@@ -397,28 +458,31 @@ $<HTMLButtonElement>('create-invite').addEventListener('click', async () => {
 $<HTMLButtonElement>('join-btn').addEventListener('click', async () => {
   joinError.hidden = true;
   if (sessions.size > 0) {
-    joinError.textContent = 'You are already in a call on this tab. Leave it before joining another.';
+    joinError.textContent = t('alreadyInCall');
     joinError.hidden = false;
     return;
   }
   try {
     const payload = await decodePayload(joinInput.value);
     if (payload.kind !== 'offer') {
-      throw new PayloadError('That is a response (answer) code. Paste the host\u2019s invite link or invite code instead.');
+      throw new PayloadError(
+        'That is a response (answer) code. Paste the host’s invite link or invite code instead.',
+        'wrongCodeOffer',
+      );
     }
     role = 'guest';
     const peerId = crypto.randomUUID();
-    const session = new PeerSession(eventsFor(peerId));
+    const session = new PeerSession(eventsFor(peerId), await loadIceServers());
     sessions.set(peerId, session);
     room.addPeer(peerId, payload.name, false);
     const answerSdp = await session.answerOfferSdp(payload.sdp, localStream);
     const code = await encodePayload({ v: 1, kind: 'answer', sdp: answerSdp, name: myName() });
     responseCode.value = code;
     joinOutput.hidden = false;
-    appendSystem(`Response code generated for ${payload.name}. Send it back to finish joining.`);
+    appendSystem(t('sysResponseFor', { name: payload.name }));
     refreshPeerUi();
   } catch (err) {
-    joinError.textContent = err instanceof Error ? err.message : 'That invite could not be used.';
+    joinError.textContent = describeError(err, 'inviteUnusable');
     joinError.hidden = false;
   }
 });
@@ -438,7 +502,7 @@ async function stopScreenShare(): Promise<void> {
   const cameraTrack = localStream?.getVideoTracks()[0] ?? null;
   await Promise.all([...sessions.values()].map((s) => s.setVideoTrack(cameraTrack).catch(() => undefined)));
   tileLocalVideo.srcObject = localStream;
-  shareBtn.textContent = '🖥️ Share screen';
+  shareBtn.textContent = t('shareScreen');
 }
 
 shareBtn.addEventListener('click', async () => {
@@ -453,9 +517,9 @@ shareBtn.addEventListener('click', async () => {
     track.addEventListener('ended', () => void stopScreenShare());
     await Promise.all([...sessions.values()].map((s) => s.setVideoTrack(track).catch(() => undefined)));
     tileLocalVideo.srcObject = screenStream;
-    shareBtn.textContent = '🛑 Stop sharing';
+    shareBtn.textContent = t('stopSharing');
   } catch {
-    toast('Screen sharing was cancelled or is unavailable.');
+    toast(t('screenShareCancelled'));
     screenStream = null;
   }
 });
@@ -472,8 +536,40 @@ leaveBtn.addEventListener('click', () => {
   pendingInvitesEl.innerHTML = '';
   joinOutput.hidden = true;
   joinInput.value = '';
-  appendSystem('You left the call.');
+  appendSystem(t('sysYouLeft'));
   refreshPeerUi();
+});
+
+/* ------------------------------------------------------------------ */
+/* Language                                                            */
+/* ------------------------------------------------------------------ */
+
+function applyLanguage(): void {
+  const lang = getLang();
+  document.documentElement.lang = lang;
+  document.querySelectorAll<HTMLElement>('[data-i18n]').forEach((el) => {
+    el.textContent = t(el.dataset.i18n as I18nKey);
+  });
+  document.querySelectorAll<HTMLElement>('[data-i18n-html]').forEach((el) => {
+    el.innerHTML = t(el.dataset.i18nHtml as I18nKey);
+  });
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-i18n-ph]').forEach((el) => {
+    el.placeholder = t(el.dataset.i18nPh as I18nKey);
+  });
+  langToggle.textContent = lang === 'ja' ? 'English' : '日本語';
+  localTileName.textContent = t('you');
+  localTileQuality.textContent = t('localLabel');
+  renderMediaStatus();
+  renderBadge();
+  updateMediaButtons();
+  shareBtn.textContent = screenStream ? t('stopSharing') : t('shareScreen');
+  if (!createInviteBtn.disabled) createInviteBtn.textContent = t('createInvite');
+  refreshPeerUi();
+}
+
+langToggle.addEventListener('click', () => {
+  setLang(getLang() === 'ja' ? 'en' : 'ja');
+  applyLanguage();
 });
 
 /* ------------------------------------------------------------------ */
@@ -499,9 +595,28 @@ const savedName = localStorage.getItem('meshmeet-name');
 if (savedName) nameInput.value = savedName;
 nameInput.addEventListener('change', () => localStorage.setItem('meshmeet-name', nameInput.value));
 
-if (location.hash.length > 8) {
-  joinInput.value = location.href;
-  toast('Invite link detected — press “Generate my response code”.');
+/**
+ * Invite links carry the code in the URL fragment. Fill the Join box with
+ * the bare code itself (not the whole URL) so "Generate my response code"
+ * works immediately — and keep doing so if the fragment changes while the
+ * page is open (e.g. the user pastes a link into an already-open tab).
+ */
+function applyInviteFromHash(): void {
+  if (location.hash.length <= 8) return;
+  let code: string;
+  try {
+    code = extractCode(location.hash);
+  } catch {
+    return;
+  }
+  if (!code.startsWith(CODE_PREFIX) || code.length <= CODE_PREFIX.length) return;
+  if (joinInput.value.trim() === code) return;
+  joinInput.value = code;
+  toast(t('inviteDetected'));
 }
 
+window.addEventListener('hashchange', applyInviteFromHash);
+
+applyLanguage();
+applyInviteFromHash();
 refreshPeerUi();

@@ -65,6 +65,13 @@ Details that make this work:
   classified as good / fair / poor, shown on each tile and in the peer list.
 - 🧹 **Clean lifecycle** — failed or closed connections are torn down, tiles
   and slots are freed, and leaving the call closes every session.
+- 🌐 **English / Japanese UI** — the whole interface is available in English
+  and Japanese (日本語). The language follows your browser by default and can
+  be switched any time with the toggle in the header; your choice is
+  remembered.
+- 🔁 **TURN relay on the Railway deployment** — when a direct path is
+  impossible (symmetric NAT, UDP-blocking networks), the Railway deployment
+  can relay media through Cloudflare TURN. See "NATs and TURN" below.
 - 🔒 **Private by construction** — there is no server to log calls, store
   chats, or leak meeting metadata. The static site itself is just files.
 
@@ -77,10 +84,23 @@ Details that make this work:
   the host sees everyone, and chat is relayed by the host so the conversation
   is shared. A full any-to-any video mesh would need every pair of guests to
   exchange codes with each other too.
-- **NATs and TURN:** MeshMeet ships with public **STUN** servers only. If a
-  participant sits behind a *symmetric NAT* or a strict corporate firewall,
-  the peers may never find a path to each other — that combination needs a
-  **TURN** relay. To use your own TURN server, set the ICE servers before the
+- **NATs and TURN:** by itself MeshMeet ships with public **STUN** servers
+  only. If a participant sits behind a *symmetric NAT* or a strict corporate
+  firewall, the peers may never find a path to each other — that combination
+  needs a **TURN** relay. Two ways to get one:
+
+  - **Railway deployment (built in):** the Node server (`server.js`) exposes
+    `GET /api/turn`. When the `TURN_KEY_ID` and `TURN_API_TOKEN` environment
+    variables are set, it asks **Cloudflare Realtime TURN** for short-lived
+    (24 h) relay credentials and hands them to the browser, which then uses
+    them automatically — no user action needed. Credentials are cached
+    server-side for about an hour and never exposed anywhere else. Without
+    the env vars, `/api/turn` simply returns the default STUN servers.
+  - **GitHub Pages stays STUN-only:** there is no server there to hold the
+    TURN API token, so `/api/turn` does not exist and the app silently falls
+    back to STUN.
+
+  To use your own TURN server instead, set the ICE servers before the
   app loads:
 
   ```html
@@ -139,7 +159,11 @@ tests, builds, and deploys to **GitHub Pages** on every push to `main`.
   stored on — any server run by this project, because there is none.
 - The only third-party requests are to the configured STUN servers, which
   learn your public IP address (that is how STUN works) but see no media,
-  no chat content, and no meeting data.
+  no chat content, and no meeting data. On the Railway deployment the
+  browser additionally fetches ICE configuration from the server's own
+  `/api/turn`; when TURN relaying kicks in, media passes through Cloudflare
+  TURN relays — still DTLS-SRTP encrypted end to end, so the relay sees
+  ciphertext and routing metadata only.
 - Display names are stored only in your browser's `localStorage`.
 
 ## License

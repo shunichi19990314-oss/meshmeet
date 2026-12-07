@@ -24,6 +24,38 @@ export function resolveIceServers(): RTCIceServer[] {
   return Array.isArray(override) && override.length > 0 ? override : DEFAULT_ICE_SERVERS;
 }
 
+/**
+ * Resolve the ICE servers to actually use, asynchronously:
+ *
+ * 1. An explicit `window.MESHMEET_ICE_SERVERS` override always wins.
+ * 2. Otherwise ask the hosting server for `GET /api/turn` — the Railway
+ *    deployment answers with short-lived Cloudflare TURN credentials when
+ *    it is configured with them, which lets peers behind symmetric NATs or
+ *    UDP-blocking networks connect through a relay.
+ * 3. On static hosting (e.g. GitHub Pages) that endpoint does not exist;
+ *    any failure quietly falls back to the built-in STUN defaults.
+ *
+ * Never throws: ICE configuration must not break the app.
+ */
+export async function fetchIceServers(
+  fetchFn: typeof fetch = (...args: Parameters<typeof fetch>) => globalThis.fetch(...args),
+): Promise<RTCIceServer[]> {
+  const override = (globalThis as { MESHMEET_ICE_SERVERS?: RTCIceServer[] }).MESHMEET_ICE_SERVERS;
+  if (Array.isArray(override) && override.length > 0) return override;
+  try {
+    const res = await fetchFn('/api/turn', { headers: { Accept: 'application/json' } });
+    if (res.ok) {
+      const data = (await res.json()) as { iceServers?: unknown };
+      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+        return data.iceServers as RTCIceServer[];
+      }
+    }
+  } catch {
+    /* no /api/turn on this host — STUN-only fallback below */
+  }
+  return DEFAULT_ICE_SERVERS;
+}
+
 const ICE_GATHER_TIMEOUT_MS = 12_000;
 
 function waitForIceComplete(pc: RTCPeerConnection): Promise<void> {

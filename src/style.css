@@ -64,6 +64,27 @@ h1 {
   white-space: nowrap;
 }
 
+.topbar-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.lang-toggle {
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  white-space: nowrap;
+}
+
+.lang-toggle:hover {
+  border-color: var(--accent);
+}
+
 .layout {
   display: grid;
   grid-template-columns: minmax(320px, 460px) 1fr;

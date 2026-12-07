@@ -25,9 +25,16 @@ export const MAX_CODE_LENGTH = 262_144;
 export const MAX_SDP_LENGTH = 131_072;
 
 export class PayloadError extends Error {
-  constructor(message: string) {
+  /**
+   * Optional i18n dictionary key (see src/i18n.ts) so the UI can show this
+   * error in the user's language. The English `message` remains the fallback.
+   */
+  readonly messageKey?: string;
+
+  constructor(message: string, messageKey?: string) {
     super(message);
     this.name = 'PayloadError';
+    this.messageKey = messageKey;
   }
 }
 
@@ -51,7 +58,7 @@ function base64UrlToBytes(text: string): Uint8Array {
   try {
     binary = atob(padded);
   } catch {
-    throw new PayloadError('That code is not valid base64 — it may be truncated or corrupted.');
+    throw new PayloadError('That code is not valid base64 — it may be truncated or corrupted.', 'errBadBase64');
   }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -82,19 +89,19 @@ async function pipeThrough(
 
 export async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
   if (typeof CompressionStream === 'undefined') {
-    throw new PayloadError('This browser does not support CompressionStream, which MeshMeet needs to shrink invite codes.');
+    throw new PayloadError('This browser does not support CompressionStream, which MeshMeet needs to shrink invite codes.', 'errNoCompression');
   }
   return pipeThrough(data, new CompressionStream('gzip'));
 }
 
 export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
-    throw new PayloadError('This browser does not support DecompressionStream, which MeshMeet needs to read invite codes.');
+    throw new PayloadError('This browser does not support DecompressionStream, which MeshMeet needs to read invite codes.', 'errNoDecompression');
   }
   try {
     return await pipeThrough(data, new DecompressionStream('gzip'));
   } catch {
-    throw new PayloadError('That code could not be decompressed — it is not a complete MeshMeet code.');
+    throw new PayloadError('That code could not be decompressed — it is not a complete MeshMeet code.', 'errBadGzip');
   }
 }
 
@@ -104,23 +111,23 @@ export async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
 
 export function validatePayloadShape(raw: unknown): SignalPayload {
   if (typeof raw !== 'object' || raw === null) {
-    throw new PayloadError('That code does not contain a MeshMeet payload.');
+    throw new PayloadError('That code does not contain a MeshMeet payload.', 'errNoPayload');
   }
   const p = raw as Record<string, unknown>;
   if (p.v !== 1) {
-    throw new PayloadError('That code is from an unsupported MeshMeet version.');
+    throw new PayloadError('That code is from an unsupported MeshMeet version.', 'errBadVersion');
   }
   if (p.kind !== 'offer' && p.kind !== 'answer') {
-    throw new PayloadError('That code is missing its offer/answer type.');
+    throw new PayloadError('That code is missing its offer/answer type.', 'errBadKind');
   }
   if (typeof p.sdp !== 'string' || !p.sdp.startsWith('v=0')) {
-    throw new PayloadError('That code does not contain a valid session description (SDP).');
+    throw new PayloadError('That code does not contain a valid session description (SDP).', 'errBadSdp');
   }
   if (p.sdp.length > MAX_SDP_LENGTH) {
-    throw new PayloadError('That session description is implausibly large and was rejected.');
+    throw new PayloadError('That session description is implausibly large and was rejected.', 'errSdpTooLarge');
   }
   if (typeof p.name !== 'string' || p.name.length === 0 || p.name.length > 64) {
-    throw new PayloadError('That code has a missing or invalid display name.');
+    throw new PayloadError('That code has a missing or invalid display name.', 'errBadName');
   }
   return { v: 1, kind: p.kind, sdp: p.sdp, name: p.name };
 }
@@ -131,7 +138,7 @@ export async function encodePayload(payload: SignalPayload): Promise<string> {
   const compressed = await gzipCompress(new TextEncoder().encode(json));
   const code = CODE_PREFIX + bytesToBase64Url(compressed);
   if (code.length > MAX_CODE_LENGTH) {
-    throw new PayloadError('The generated invite code is unexpectedly large and was not produced.');
+    throw new PayloadError('The generated invite code is unexpectedly large and was not produced.', 'errCodeTooLarge');
   }
   return code;
 }
@@ -154,13 +161,13 @@ export function extractCode(input: string): string {
 export async function decodePayload(input: string): Promise<SignalPayload> {
   const code = extractCode(input);
   if (code.length === 0) {
-    throw new PayloadError('No code was provided.');
+    throw new PayloadError('No code was provided.', 'errNoCode');
   }
   if (code.length > MAX_CODE_LENGTH) {
-    throw new PayloadError('That code is far too long to be a MeshMeet code.');
+    throw new PayloadError('That code is far too long to be a MeshMeet code.', 'errTooLong');
   }
   if (!code.startsWith(CODE_PREFIX)) {
-    throw new PayloadError(`That does not look like a MeshMeet code (codes start with "${CODE_PREFIX}").`);
+    throw new PayloadError(`That does not look like a MeshMeet code (codes start with "${CODE_PREFIX}").`, 'errNotMeshmeet');
   }
   const compressed = base64UrlToBytes(code.slice(CODE_PREFIX.length));
   const jsonBytes = await gzipDecompress(compressed);
@@ -168,7 +175,7 @@ export async function decodePayload(input: string): Promise<SignalPayload> {
   try {
     parsed = JSON.parse(new TextDecoder().decode(jsonBytes));
   } catch {
-    throw new PayloadError('That code decompressed but its contents are not readable JSON.');
+    throw new PayloadError('That code decompressed but its contents are not readable JSON.', 'errBadJson');
   }
   return validatePayloadShape(parsed);
 }
